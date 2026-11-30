@@ -433,17 +433,13 @@ diff --git a/target/linux/qualcommax/ipq50xx/base-files/etc/board.d/01_leds b/ta
 index 874e96d489..7b8fd6c6a4 100644
 --- a/target/linux/qualcommax/ipq50xx/base-files/etc/board.d/01_leds
 +++ b/target/linux/qualcommax/ipq50xx/base-files/etc/board.d/01_leds
-@@ -9,7 +9,13 @@ board_config_update
+@@ -9,7 +9,9 @@ board_config_update
  board=$(board_name)
  
  case "$board" in
 -cmcc,pz-l8|\
 +cmcc,pz-l8)
-+	# The external QCA8337 is driven by qca-ssdk/swconfig, not DSA, so there is
-+	# no netdev called "wan" to bind the trigger to: WAN traffic runs over GMAC1
-+	# (eth1, switch port 6).  Naming a DSA-style port here leaves device_name
-+	# empty and the LED dark.  Only link_1000 exists on this port.
-+	ucidef_set_led_netdev "wan" "WAN" "green:wan" "eth1" "tx rx link_1000"
++	ucidef_set_led_heartbeat "wan" "WAN" "green:wan"
 +	;;
  elecom,wrc-x3000gs2|\
  iodata,wn-dax3000gr)
