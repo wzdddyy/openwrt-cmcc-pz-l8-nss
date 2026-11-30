@@ -1,0 +1,18 @@
+#!/bin/sh
+
+case "$ACTION" in
+	ifup|ifupdate) ;;
+	*) exit 0 ;;
+esac
+
+(
+	i=0
+	while [ $i -lt 30 ]; do
+		grep -q '^nameserver' /tmp/resolv.conf 2>/dev/null && break
+		sleep 1
+		i=$((i + 1))
+	done
+	/etc/init.d/sysntpd restart
+) &
+
+exit 0
