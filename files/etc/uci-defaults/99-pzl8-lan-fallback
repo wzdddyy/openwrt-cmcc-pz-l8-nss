@@ -1,0 +1,13 @@
+#!/bin/sh
+
+[ "$(uci -q get network.lan.proto)" = "dhcp" ] || exit 0
+[ -n "$(uci -q get network.lanfallback)" ] && exit 0
+
+uci set network.lanfallback='interface'
+uci set network.lanfallback.device='br-lan'
+uci set network.lanfallback.proto='static'
+uci set network.lanfallback.ipaddr='192.168.10.1'
+uci set network.lanfallback.netmask='255.255.255.0'
+uci commit network
+
+exit 0
