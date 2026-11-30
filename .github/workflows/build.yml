@@ -1,13 +1,16 @@
 name: Build CMCC PZ-L8 (NSS)
 
 on:
-  push:
-    branches: [ main ]
-    paths-ignore: [ 'docs/**', 'README.md', '**.md' ]
-  pull_request:
-    branches: [ main ]
   workflow_dispatch:
     inputs:
+      wifi_ssid:
+        description: 'Wi-Fi SSID, used for both bands (1-32 characters)'
+        required: true
+        type: string
+      wifi_password:
+        description: 'Wi-Fi password, WPA2-PSK (8-63 characters)'
+        required: true
+        type: string
       openwrt_ref:
         description: 'OpenWrt tag or commit to build against'
         required: false
@@ -27,20 +30,14 @@ env:
   OPENWRT_REF: ${{ github.event.inputs.openwrt_ref || 'v25.12.5' }}
   TZ: Asia/Shanghai
 
-# One build per branch. A newer push cancels the older run rather than racing
-# it to the Releases page - both would publish with make_latest, and the loser
-# of that race is whichever finishes second, not whichever is newer. Manual
-# runs get their own group per run id so a push cannot cancel them.
 concurrency:
-  group: build-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  group: build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-24.04
 
-    # Only the release step needs this, and without it GITHUB_TOKEN is
-    # read-only by default and action-gh-release fails with 403.
     permissions:
       contents: write
 
@@ -50,9 +47,52 @@ jobs:
         with:
           path: pzl8-nss
 
+      - name: Apply the Wi-Fi SSID and password
+        env:
+          WIFI_SSID: ${{ github.event.inputs.wifi_ssid }}
+          WIFI_PASSWORD: ${{ github.event.inputs.wifi_password }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$WIFI_PASSWORD"
+
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          ssid = os.environ["WIFI_SSID"]
+          psk = os.environ["WIFI_PASSWORD"]
+
+          def die(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          if not 1 <= len(ssid.encode()) <= 32:
+              die("wifi_ssid must be 1-32 bytes")
+          if not 8 <= len(psk) <= 63:
+              die("wifi_password must be 8-63 characters (WPA2-PSK)")
+          if "'" in ssid or "'" in psk:
+              die("single quotes are not supported in wifi_ssid / wifi_password")
+
+          path = "pzl8-nss/files/etc/config/wireless"
+          with open(path) as f:
+              text = f.read()
+
+          text, n_ssid = re.subn(r"(\toption ssid ')[^'\n]*'",
+                                 lambda m: m.group(1) + ssid + "'", text)
+          text, n_key = re.subn(r"(\toption key ')[^'\n]*'",
+                                lambda m: m.group(1) + psk + "'", text)
+          if n_ssid != 2 or n_key != 2:
+              die(f"expected 2 ssid and 2 key options, found {n_ssid} and {n_key}")
+
+          with open(path, "w") as f:
+              f.write(text)
+          print(f"set ssid {ssid!r} on {n_ssid} interfaces, "
+                f"{len(psk)}-character key on {n_key}")
+          PY
+
       - name: Free up disk space
         run: |
-          # An OpenWrt build needs well over the ~14 GB a stock runner leaves free.
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
                       /usr/local/share/boost /usr/lib/jvm "$AGENT_TOOLSDIRECTORY"
           sudo docker image prune -af || true
@@ -77,17 +117,9 @@ jobs:
           fetch-depth: 0
 
       - name: Prepare the tree
-        # No chmod here on purpose: git records setup.sh as 100755 and
-        # actions/checkout preserves it, so if this ever fails with Permission
-        # denied the repository has lost the bit and that is worth seeing.
         run: |
           pzl8-nss/scripts/setup.sh "$GITHUB_WORKSPACE/openwrt"
 
-      # SONiC fullcone NAT from openwrt-sonic-fullcone: its kernel, libnftnl,
-      # nftables and fw4 patches and the LuCI options, put in place by that
-      # project's own script.  CI-only for the same reason as Argon below.  There
-      # is nothing to select afterwards - it builds into nft_masq, xt_MASQUERADE
-      # and packages the image already has - and the image ships with it off.
       - name: Add SONiC fullcone NAT
         env:
           FULLCONE_REPO: https://github.com/mufeng05/openwrt-sonic-fullcone
@@ -95,30 +127,19 @@ jobs:
           set -euo pipefail
           git clone --depth 1 "$FULLCONE_REPO" fullcone
 
-          # Tracking master, so record what that actually was for this image.
           FULLCONE_SHA=$(git -C fullcone rev-parse HEAD)
           git -C fullcone --no-pager log -1 --format='fullcone %h  %ci  %s'
           echo "FULLCONE_COMMIT=$(git -C fullcone rev-parse --short HEAD)" >> "$GITHUB_ENV"
 
-          # Needs the feeds installed, which setup.sh has done.
           ( cd openwrt && bash "$GITHUB_WORKSPACE/fullcone/add_sonic_fullcone.sh" ) |
               tee "$RUNNER_TEMP/fullcone.log"
 
-          # The script skips whatever it cannot place and still exits 0.  An
-          # image that says fullcone and has none is worse than a failed build.
           grep -q '=== Done: [0-9]* applied, 0 skipped ===' "$RUNNER_TEMP/fullcone.log" ||
               { echo "::error::add_sonic_fullcone.sh skipped something"; exit 1; }
 
-          # It clones master again by itself, seconds after the clone above.  If
-          # master moved in between, the commit recorded above is not the one
-          # that was applied.
           [ "$(git ls-remote "$FULLCONE_REPO" HEAD | cut -f1)" = "$FULLCONE_SHA" ] ||
               { echo "::error::fullcone master moved during this step, re-run it"; exit 1; }
 
-      # Argon is not in OpenWrt's luci feed, so it is cloned here rather than by
-      # setup.sh - a local build should not depend on a network fetch it did not
-      # ask for, and the seed config stays free of a symbol that only resolves
-      # in CI.  The package lives in package/ and needs no feed machinery.
       - name: Add the Argon theme
         env:
           ARGON_REPO: https://github.com/jerrykuku/luci-theme-argon.git
@@ -126,7 +147,6 @@ jobs:
           set -eu
           git clone --depth 1 "$ARGON_REPO" openwrt/package/luci-theme-argon
 
-          # Tracking master, so record what that actually was for this image.
           ARGON_COMMIT=$(git -C openwrt/package/luci-theme-argon \
                              rev-parse --short HEAD)
           git -C openwrt/package/luci-theme-argon --no-pager log -1 \
@@ -166,7 +186,6 @@ jobs:
         run: |
           cd openwrt
           make download -j8 V=s 2>&1 | grep -iE '^(Downloading|ERROR|.*failed)' || true
-          # a zero-length download is a silent poison pill later in the build
           find dl -size -1024c -type f -print -delete || true
 
       - name: Build
@@ -190,8 +209,6 @@ jobs:
             echo "fullcone_commit=${FULLCONE_COMMIT:-none}"
             echo "date=$(date -u '+%Y-%m-%d %H:%M UTC')"
           } | tee "$GITHUB_WORKSPACE/build-info.txt"
-          # Seconds, because this is the tag: at minute resolution two runs
-          # finishing in the same minute ask GitHub for the same tag name.
           echo "DATE=$(date '+%Y%m%d_%H%M%S')" >> "$GITHUB_ENV"
           echo "FIRMWARE=$GITHUB_WORKSPACE/openwrt/bin/targets/qualcommax/ipq50xx" >> "$GITHUB_ENV"
 
@@ -199,10 +216,6 @@ jobs:
         if: success()
         run: ls -lh "$FIRMWARE" && cat openwrt/bin/targets/qualcommax/ipq50xx/*.manifest | head -40
 
-      # The bootloader's web recovery page does not take a .ubi.  It runs
-      # `imgaddr=$fileaddr && source $imgaddr:script` on the upload, so the
-      # payload has to be a FIT carrying its own flashing script; a raw ubinized
-      # image reports success and writes nothing.  See docs/RECOVERY.md.
       - name: Build the U-Boot recovery image
         if: success()
         run: |
@@ -211,24 +224,9 @@ jobs:
           BASE=$(basename "$UBI" -squashfs-factory.ubi)
           MIBIB="$GITHUB_WORKSPACE/pzl8-nss/scripts/pz-l8-116m-mibib.bin"
 
-          # Two variants, see docs/RECOVERY.md:
-          #   -uboot-recovery.fit       writes rootfs only. Correct on the single
-          #                             110M layout (this project's, and nwrt's).
-          #   -uboot-recovery-116m.fit  also writes the 110M partition table first,
-          #                             converting a genuine A/B factory board. The
-          #                             MIBIB is read back and byte-compared before
-          #                             rootfs is touched; still, writing MIBIB can
-          #                             hard-brick on power loss, which is why it is
-          #                             a separate, clearly-named file rather than
-          #                             the default.
-          build_fit() {   # <out.fit> [mibib.bin]
-            # OW first so a build tree's own mkimage wins; the apt ones are the
-            # fallback and work equally well.
+          build_fit() {
             OW="$GITHUB_WORKSPACE/openwrt" \
               python3 "$GITHUB_WORKSPACE/pzl8-nss/scripts/mkrecovery.py" "$UBI" "$1" ${2:+"$2"}
-            # The bootloader refuses anything over 32 MiB, so a FIT that grew past
-            # it would be published and then rejected at the one moment it is
-            # needed.  Fail the build instead.
             SIZE=$(stat -c %s "$1")
             echo "$(basename "$1"): $SIZE bytes"
             if [ "$SIZE" -gt 33554432 ]; then
@@ -294,15 +292,10 @@ jobs:
             build-info.txt
           if-no-files-found: error
 
-      # Every green build of main gets a release, because run artifacts expire
-      # and need a login to fetch.  Pull requests do not, and a manual run can
-      # opt out by unticking make_release.
       - name: Publish release
         if: >-
           success() && github.ref == 'refs/heads/main' &&
-          (github.event_name == 'push' ||
-           (github.event_name == 'workflow_dispatch' &&
-            github.event.inputs.make_release == 'true'))
+          github.event.inputs.make_release == 'true'
         uses: softprops/action-gh-release@v3.0.3
         with:
           tag_name: build-${{ env.DATE }}
