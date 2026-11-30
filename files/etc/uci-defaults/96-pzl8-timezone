@@ -1,0 +1,16 @@
+#!/bin/sh
+
+cur=$(uci -q get system.@system[0].zonename)
+case "$cur" in
+	''|UTC)
+		uci set system.@system[0].timezone='CST-8'
+		uci set system.@system[0].zonename='Asia/Shanghai'
+		uci commit system
+
+		echo 'CST-8' > /etc/TZ
+		[ -f /usr/share/zoneinfo/Asia/Shanghai ] &&
+			ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+		;;
+esac
+
+exit 0
