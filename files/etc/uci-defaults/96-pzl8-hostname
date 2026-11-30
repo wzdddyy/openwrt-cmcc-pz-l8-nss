@@ -1,0 +1,11 @@
+#!/bin/sh
+
+cur=$(uci -q get system.@system[0].hostname)
+case "$cur" in
+	''|OpenWrt|PZ-L8-[0-9A-F][0-9A-F][0-9A-F][0-9A-F])
+		uci set system.@system[0].hostname='PZ-L8-AP'
+		uci commit system
+		;;
+esac
+
+exit 0
