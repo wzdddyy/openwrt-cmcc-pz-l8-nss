@@ -1,0 +1,21 @@
+#!/bin/sh
+
+[ -f /etc/config/network ] || exit 1
+[ -n "$(uci -q get network.wan)" ] || exit 0
+
+uci -q delete network.wan
+uci -q delete network.wan6
+
+uci set network.lan.proto='dhcp'
+uci -q delete network.lan.ipaddr
+uci -q delete network.lan.ip6assign
+
+uci set network.@switch_vlan[0].ports='1 2 3 4 5'
+uci -q delete network.@switch_vlan[1]
+uci commit network
+
+/etc/init.d/firewall disable
+/etc/init.d/dnsmasq disable
+/etc/init.d/odhcpd disable
+
+exit 0
