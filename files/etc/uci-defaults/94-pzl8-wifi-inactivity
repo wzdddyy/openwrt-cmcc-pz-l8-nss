@@ -1,0 +1,13 @@
+#!/bin/sh
+
+changed=0
+for section in $(uci -q show wireless | sed -n 's/^\(wireless\.[^=]*\)=wifi-iface$/\1/p'); do
+	[ "$(uci -q get "$section.mode")" = "ap" ] || continue
+	[ -n "$(uci -q get "$section.max_inactivity")" ] && continue
+	uci -q set "$section.max_inactivity=86400"
+	changed=1
+done
+
+[ "$changed" = 1 ] && uci -q commit wireless
+
+exit 0
